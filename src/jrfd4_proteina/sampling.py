@@ -413,36 +413,29 @@ def simulate(
         raise ValueError("empty schedule")
     emit_bb, emit_lat = batch.design_mask, batch.latent_mask
     x = (state.bb_ca, state.local_latents)
-    last = clean = None
-    start = 0
-    for width, depth in schedule.bands:
-        band = slice(start, start + width)
-        xs = (
-            (schedule.t[band], schedule.t_next[band], schedule.g[band], schedule.stochastic[band]),
-            jax.tree.map(lambda a, band=band: a[band], steps),
+    depths = jnp.asarray(schedule.depths, dtype=jnp.int32)
+    xs = ((schedule.t, schedule.t_next, schedule.g, schedule.stochastic, depths), steps)
+
+    def body(x, step):
+        (t, t_next, g, stochastic, depth), eps = step
+        x_bb, x_lat = x
+        if fixed_bb_ca is not None:
+            x0 = _bb_ca_noise(batch, eps.marginal_bb_ca, eps.marginal_offsets, noise_config[0])
+            x_bb = (1.0 - t[0]) * x0 + t[0] * fixed_bb_ca * emit_bb[:, None]
+        out = model(batch, FlowInputs(x_bb, x_lat, t[0], t[1], eps.coord_group_priority), depth)
+        clean = (
+            (x_bb + (1.0 - t[0]) * out.v_bb_ca) * emit_bb[:, None],
+            (x_lat + (1.0 - t[1]) * out.v_local_latents) * emit_lat[:, None],
         )
+        x_bb = _step(config.bb_ca, x_bb, out.v_bb_ca, t[0], t_next[0], g[0], stochastic[0], eps.bb_ca, emit_bb)
+        x_lat = _step(config.local_latents, x_lat, out.v_local_latents, t[1], t_next[1], g[1], stochastic[1],
+                      eps.local_latents, emit_lat)
+        if fixed_bb_ca is not None:
+            x_bb = jnp.where(t_next[0] >= 1.0, fixed_bb_ca * emit_bb[:, None], x_bb)
+        return (x_bb, x_lat), (out, clean)
 
-        def body(x, step, depth=depth):
-            (t, t_next, g, stochastic), eps = step
-            x_bb, x_lat = x
-            if fixed_bb_ca is not None:
-                x0 = _bb_ca_noise(batch, eps.marginal_bb_ca, eps.marginal_offsets, noise_config[0])
-                x_bb = (1.0 - t[0]) * x0 + t[0] * fixed_bb_ca * emit_bb[:, None]
-            out = model(batch, FlowInputs(x_bb, x_lat, t[0], t[1], eps.coord_group_priority), depth)
-            clean = (
-                (x_bb + (1.0 - t[0]) * out.v_bb_ca) * emit_bb[:, None],
-                (x_lat + (1.0 - t[1]) * out.v_local_latents) * emit_lat[:, None],
-            )
-            x_bb = _step(config.bb_ca, x_bb, out.v_bb_ca, t[0], t_next[0], g[0], stochastic[0], eps.bb_ca, emit_bb)
-            x_lat = _step(config.local_latents, x_lat, out.v_local_latents, t[1], t_next[1], g[1], stochastic[1],
-                          eps.local_latents, emit_lat)
-            if fixed_bb_ca is not None:
-                x_bb = jnp.where(t_next[0] >= 1.0, fixed_bb_ca * emit_bb[:, None], x_bb)
-            return (x_bb, x_lat), (out, clean)
-
-        x, (outs, cleans) = jax.lax.scan(body, x, xs)
-        last, clean = jax.tree.map(lambda a: a[-1], (outs, cleans))
-        start += width
+    x, (outs, cleans) = jax.lax.scan(body, x, xs)
+    last, clean = jax.tree.map(lambda a: a[-1], (outs, cleans))
     return Trajectory(State(*x), State(*clean), last)
 
 
@@ -526,6 +519,18 @@ class RFD4Proteina(eqx.Module):
                            f.insertion_k_proj)
         flow = eqx.tree_at(heads, matmul_dtype(self.flow, jnp.bfloat16), heads(self.flow))
         return eqx.tree_at(lambda m: m.flow, self, flow)
+
+    def accelerate(
+        self,
+        *,
+        precision: str = "bf16",
+        kernels: str = "auto",
+    ) -> RFD4Proteina:
+        """Return an accelerated copy via `jrfd4_proteina.accelerate` (fused projections, folded AdaLN,
+        shared pair biases, 16-aligned scanned trunk, and Hopper/Blackwell Mosaic GPU BF16/FP8 kernels)."""
+        from jrfd4_proteina.accelerate import accelerate as _accelerate
+
+        return _accelerate(self, precision=precision, kernels=kernels)
 
 
 def sample(model: RFD4Proteina, batch: Batch, config: SamplingConfig, *, key: PRNGKeyArray) -> Design:
