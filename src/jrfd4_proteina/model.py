@@ -180,7 +180,7 @@ class LocalLatentsTransformer(eqx.Module):
         s_init = self.init_repr_factory(batch, inputs).astype(jnp.float32) * mask[:, None]  # f32 residual streams
         z_init = self.pair_repr_builder(batch, inputs).astype(jnp.float32)
         static = isinstance(n_recycle, int)
-        n_recycle = max(1, n_recycle) if static else jnp.maximum(1, n_recycle)
+        n_recycle = max(1, n_recycle) if static else jnp.maximum(jnp.int32(1), jnp.asarray(n_recycle, jnp.int32))
         condition_remaining = (
             self.recycle_dim is not None and (not static or n_recycle > 1) and condition_on_remaining is not False
         )
@@ -197,10 +197,10 @@ class LocalLatentsTransformer(eqx.Module):
             return self.trunk(s_in, z_in, c, mask)
 
         s, z = jnp.zeros_like(s_init), jnp.zeros_like(z_init)
-        s, z = jax.lax.fori_loop(
-            0, n_recycle - 1, lambda cycle, sz: jax.lax.stop_gradient(trunk_pass(cycle, *sz)), (s, z)
+        s, z = jax.lax.stop_gradient(
+            jax.lax.fori_loop(0, n_recycle - 1, lambda cycle, sz: trunk_pass(cycle, *sz), (s, z))
         )
-        s, _ = trunk_pass(jnp.asarray(n_recycle - 1), s, z)
+        s, _ = trunk_pass(jnp.asarray(n_recycle - 1, jnp.int32), s, z)
 
         emit_bb_ca, emit_latents = batch.design_mask, batch.latent_mask
         s_detached = jax.lax.stop_gradient(s)
